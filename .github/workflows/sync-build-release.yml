@@ -17,6 +17,10 @@ on:
         description: '上游没更新也强制编译一次'
         type: boolean
         default: true
+      simulate_failure:
+        description: '故意让构建失败，用来测试失败通知（issue/邮件）'
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -92,6 +96,13 @@ jobs:
     timeout-minutes: 360
 
     steps:
+      - name: Simulated failure (tests the notification path)
+        if: ${{ github.event.inputs.simulate_failure == 'true' }}
+        shell: pwsh
+        run: |
+          Write-Error "simulated failure to test issue/email notifications"
+          exit 1
+
       - name: Checkout ${{ env.CUSTOM_BRANCH }}
         uses: actions/checkout@v4
         with:
