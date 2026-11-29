@@ -325,8 +325,8 @@ namespace Rv
         maxcram = 1.0;   // 1 GB
         maxlram = 1.0;   // 1 GB
         maxbwait = 5.0;  // seconds
-        lookback = 25.0; // percent
-        readerThreads = (numLogicalCPUs > 4) ? std::min(numLogicalCPUs / 4, 4) : 1;
+        lookback = 0.0;  // percent (local fork: keep no look-ahead cache behind the playhead)
+        readerThreads = 1; // fixed at 1 (upstream derives it from the CPU count, capped at 4)
         workItemThreads = (numLogicalCPUs > 4) ? std::min(numLogicalCPUs / 4, 4) : 1;
         cacheOutsideRegion = 0;
         apple = 0;
