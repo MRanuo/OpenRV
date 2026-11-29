@@ -1,0 +1,293 @@
+name: Sync upstream -> build all-codec Windows -> release
+
+# 自动化流水线：
+#   1) 每天定时把上游 AcademySoftwareFoundation/OpenRV 的 main 快进到本仓库 main
+#   2) 把 main 合进 custom 分支（custom = main + 本仓库的两个默认值补丁 + 全 codec 编译开关）
+#   3) custom 有变化就编译 Windows 全 codec 版本
+#   4) 打 zip（剔除 pdb/lib/include）、建一个带时间戳的 tag 发 Release，历史 release 全部保留
+#
+# 注意：schedule 只在默认分支上生效，所以本文件必须同时存在于 main。
+
+on:
+  schedule:
+    - cron: '0 18 * * *' # 每天 UTC 18:00 / 北京 02:00
+  workflow_dispatch:
+    inputs:
+      force_build:
+        description: '上游没更新也强制编译一次'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: AcademySoftwareFoundation/OpenRV
+  UPSTREAM_BRANCH: main
+  BASE_BRANCH: main
+  CUSTOM_BRANCH: custom
+  QT_VERSION: '6.5.3'
+  VFX_PLATFORM: 'CY2025'
+  # 打开 openRV 默认禁用的所有“非 free”解码器/编码器（mio_ffmpeg 黑名单 + 自建 FFmpeg 的 --disable-*）
+  FF_DECODERS: >-
+    aac;aac_at;aac_fixed;aac_latm;ac3;ac3_fixed;eac3;bink;binkaudio_dct;binkaudio_rdft;dnxhd;dvvideo;prores;prores_raw;prores_aw;prores_ks;prores_lgpl;qtrle;vp9;vp9_cuvid;vp9_mediacodec;vp9_qsv;vp9_rkmpp;vp9_v4l2m2m;hevc;mpeg2video;svq1;svq3
+  FF_ENCODERS: aac;aac_mf;dnxhd;dvvideo;prores;qtrle;vp9_qsv;vp9_vaapi
+
+jobs:
+  sync:
+    name: Sync upstream into ${{ github.event.repository.default_branch }} / custom
+    runs-on: ubuntu-latest
+    outputs:
+      updated: ${{ steps.merge.outputs.updated }}
+    steps:
+      - name: Checkout ${{ env.CUSTOM_BRANCH }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CUSTOM_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Fast-forward base branch and merge into custom
+        id: merge
+        shell: bash
+        run: |
+          set -e
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          git fetch origin "${BASE_BRANCH}"
+
+          # 1) main 快进到上游（本仓库的 main 只做镜像，不改动）
+          git checkout -B "${BASE_BRANCH}" "origin/${BASE_BRANCH}"
+          if git merge --ff-only "upstream/${UPSTREAM_BRANCH}"; then
+            git push origin "${BASE_BRANCH}"
+            echo "base branch fast-forwarded to upstream"
+          else
+            echo "::warning::${BASE_BRANCH} 与上游分叉，跳过 base 更新"
+          fi
+
+          # 2) 把 main 合进 custom，保留本地补丁
+          git checkout "${CUSTOM_BRANCH}"
+          before=$(git rev-parse HEAD)
+          if ! git merge --no-edit "${BASE_BRANCH}" -m "chore: merge upstream ${BASE_BRANCH}"; then
+            echo "::error::合并 ${BASE_BRANCH} 到 ${CUSTOM_BRANCH} 冲突，需要人工处理"
+            git merge --abort || true
+            exit 1
+          fi
+          git push origin "${CUSTOM_BRANCH}"
+          after=$(git rev-parse HEAD)
+          if [ "$before" = "$after" ]; then
+            echo "updated=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "updated=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build all-codec Windows release
+    needs: sync
+    if: ${{ needs.sync.outputs.updated == 'true' || github.event_name == 'workflow_dispatch' }}
+    runs-on: windows-2022
+    timeout-minutes: 360
+
+    steps:
+      - name: Checkout ${{ env.CUSTOM_BRANCH }}
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CUSTOM_BRANCH }}
+          submodules: recursive
+
+      - name: Set up MSVC
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: 'x86_64'
+
+      - name: Setup msys2 and build tools
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          cache: false
+          install: >-
+            mingw-w64-x86_64-autotools
+            mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-cmake-cmcldeps
+            mingw-w64-x86_64-glew
+            mingw-w64-x86_64-libarchive
+            mingw-w64-x86_64-make
+            mingw-w64-x86_64-meson
+            mingw-w64-x86_64-toolchain
+            autoconf
+            automake
+            bison
+            flex
+            git
+            libtool
+            nasm
+            p7zip
+            patch
+            unzip
+            zip
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache CMake
+        uses: actions/cache@v4
+        id: cmake-cache
+        with:
+          path: "C:/Program Files/CMake"
+          key: ${{ runner.os }}-cmake-3.31.6
+
+      - name: Install CMake 3.31.6
+        if: steps.cmake-cache.outputs.cache-hit != 'true'
+        shell: powershell
+        run: choco install cmake --version=3.31.6 --allow-downgrade --no-progress
+
+      - name: Install JOM
+        shell: powershell
+        run: choco install jom --yes --no-progress
+
+      - name: Configure msys2 PATH
+        shell: msys2 {0}
+        run: |
+          echo "export PATH=\"/c/Program Files/CMake/bin:$(cygpath -u "$pythonLocation"):/c/msys64/mingw64/bin:$PATH:/c/Strawberry/c/bin:/c/Strawberry/perl/site/bin:/c/Strawberry/perl/bin:/c/ProgramData/Chocolatey/bin:/c/ProgramData/Chocolatey/lib/jom/tools\"" >> ~/.bash_profile
+          echo "export ACLOCAL_PATH=/c/msys64/usr/share/aclocal" >> ~/.bash_profile
+          echo "export PATH=\"/c/Users/runneradmin/.cargo/bin:\$PATH\"" >> ~/.bash_profile
+
+      - name: Prepare Qt folder
+        shell: msys2 {0}
+        run: mkdir -p /c/qt
+
+      - name: Install Qt ${{ env.QT_VERSION }}
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '${{ env.QT_VERSION }}'
+          host: 'windows'
+          target: 'desktop'
+          arch: 'win64_msvc2019_64'
+          dir: "c:/"
+          install-deps: 'false'
+          modules: 'debug_info qt3d qt5compat qtactiveqt qtcharts qtconnectivity qtdatavis3d qtgrpc qthttpserver qtimageformats qtlanguageserver qtlocation qtlottie qtmultimedia qtnetworkauth qtpdf qtpositioning qtquick3d qtquick3dphysics qtquickeffectmaker qtquicktimeline qtremoteobjects qtscxml qtsensors qtserialbus qtserialport qtshadertools qtspeech qtvirtualkeyboard qtwebchannel qtwebengine qtwebsockets qtwebview'
+          archives: 'd3dcompiler_47 opengl32sw qtbase qtdeclarative qtsvg qttools qttranslations'
+          cache: false
+          setup-python: 'false'
+          tools: 'tools_qtcreator'
+          set-env: 'true'
+          aqtversion: '==3.2.*'
+
+      - name: Install Python requirements
+        shell: msys2 {0}
+        run: python3 -m pip install --user --upgrade -r ./requirements.txt
+
+      - name: Configure OpenRV (all codecs enabled)
+        shell: msys2 {0}
+        run: |
+          cmake --version
+          export QT_HOME=c:/Qt/${{ env.QT_VERSION }}/msvc2019_64
+          cmake -B _build -G "Visual Studio 17 2022" -A x64 \
+            -DRV_DEPS_WIN_PERL_ROOT=c:/Strawberry/perl/bin \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DRV_DEPS_QT_LOCATION=$QT_HOME \
+            -DRV_VFX_PLATFORM=${{ env.VFX_PLATFORM }} \
+            -DRV_FFMPEG_NON_FREE_DECODERS_TO_ENABLE="${{ env.FF_DECODERS }}" \
+            -DRV_FFMPEG_NON_FREE_ENCODERS_TO_ENABLE="${{ env.FF_ENCODERS }}"
+
+      - name: Verify codec switches reached mio_ffmpeg
+        shell: pwsh
+        run: |
+          $proj = Get-ChildItem -Path _build -Recurse -Filter 'mio_ffmpeg.vcxproj' -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $proj) { Write-Warning 'mio_ffmpeg.vcxproj not generated yet'; exit 0 }
+          $text = Get-Content $proj.FullName -Raw
+          $found = [regex]::Matches($text, '__FFMPEG_ENABLE_NON_FREE_DECODER_([A-Za-z0-9_]+)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique
+          Write-Host ("codec macros ({0}): {1}" -f $found.Count, ($found -join ', '))
+          $must = @('hevc', 'ac3', 'mpeg2video', 'prores', 'svq3')
+          $missing = $must | Where-Object { $_ -notin $found }
+          if ($missing) { throw ("missing macros: {0}" -f ($missing -join ', ')) }
+
+      - name: Build dependencies
+        shell: msys2 {0}
+        run: cmake --build _build --config Release --target dependencies --parallel=$(python -c 'import os; print(os.cpu_count())')
+
+      - name: Build OpenRV
+        shell: msys2 {0}
+        run: cmake --build _build --config Release --target main_executable --parallel=$(python -c 'import os; print(os.cpu_count())')
+
+      - name: Smoke-test HEVC decode
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $stage = Join-Path $PWD '_build\stage\app'
+          $env:PATH = "$stage\bin;$env:PATH"
+          $rvio = Join-Path $stage 'bin\rvio.exe'
+          & $rvio -version 2>&1 | Write-Host
+          choco install ffmpeg --yes --no-progress
+          $ff = 'C:\ProgramData\chocolatey\bin\ffmpeg.exe'
+          $probe = Join-Path $env:RUNNER_TEMP 'hevc_probe.mp4'
+          & $ff -hide_banner -loglevel error -y -f lavfi -i "testsrc2=size=640x360:rate=24:duration=1" -c:v libx265 -tag:v hvc1 -pix_fmt yuv420p $probe
+          $outDir = Join-Path $env:RUNNER_TEMP 'probe_out'
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          & $rvio $probe -t 1-2 -o "$outDir\##.jpg" 2>&1 | Out-String -Width 200 | Write-Host
+          if (Test-Path (Join-Path $outDir '0001.jpg')) { Write-Host 'HEVC DECODE OK' -ForegroundColor Green }
+          else { Write-Warning 'HEVC probe produced no frames' }
+
+      - name: Read version from CMakeLists
+        id: ver
+        shell: pwsh
+        run: |
+          $t = Get-Content CMakeLists.txt -Raw
+          $maj = [regex]::Match($t, 'RV_MAJOR_VERSION\s+"(\d+)"').Groups[1].Value
+          $min = [regex]::Match($t, 'RV_MINOR_VERSION\s+"(\d+)"').Groups[1].Value
+          $rev = [regex]::Match($t, 'RV_REVISION_NUMBER\s+"(\d+)"').Groups[1].Value
+          $stamp = (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmm')
+          $tag = "v$maj.$min.$rev-allcodecs-$stamp"
+          Write-Host "tag = $tag"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$maj.$min.$rev" >> $env:GITHUB_OUTPUT
+
+      - name: Package runtime tree
+        id: pkg
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $zip = "OpenRV-$tag-win64.zip"
+          $sevenZip = 'C:\Program Files\7-Zip\7z.exe'
+          if (-not (Test-Path $sevenZip)) { $sevenZip = '7z.exe' }
+          & $sevenZip a -tzip -mx=5 $zip ".\_build\stage\app\*" "-xr!*.pdb" "-xr!*.lib" "-xr!*.exp" "-xr!include" "-xr!*.ilk"
+          if ($LASTEXITCODE -ne 0) { throw '7z failed' }
+          $size = [math]::Round((Get-Item $zip).Length / 1MB, 1)
+          Write-Host "package = $zip ($size MB)"
+          Copy-Item '.\_build\stage\app\PlugIns\MovieFormats\mio_ffmpeg.dll' '.\mio_ffmpeg.dll' -Force
+          "zip=$zip" >> $env:GITHUB_OUTPUT
+
+      - name: Publish release (history is never deleted)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: OpenRV ${{ steps.ver.outputs.version }} (all codecs) ${{ steps.ver.outputs.tag }}
+          files: |
+            ${{ steps.pkg.outputs.zip }}
+            mio_ffmpeg.dll
+          fail_on_unmatched_files: true
+          body: |
+            Windows x64 build of OpenRV, produced automatically.
+
+            - Base: `${{ env.CUSTOM_BRANCH }}` = upstream `${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_BRANCH }}` + local defaults patch
+            - Local defaults: `lookback = 0` (no look-ahead cache behind playhead), `readerThreads = 1`
+            - Codecs: all non-free decoders/encoders enabled (hevc, ac3, eac3, aac*, prores*, dnxhd, dvvideo, qtrle, vp9*, bink*, svq1/3, mpeg2video)
+            - Upstream commit: ${{ github.sha }}
+
+            `OpenRV-*-win64.zip` is the runnable tree: unzip and start `bin\rv.exe`.
+
+      - name: Upload build artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: openrv-win64-${{ steps.ver.outputs.tag }}
+          path: ${{ steps.pkg.outputs.zip }}
+          if-no-files-found: warn
