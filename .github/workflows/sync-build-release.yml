@@ -20,6 +20,7 @@ on:
 
 permissions:
   contents: write
+  issues: write
 
 env:
   UPSTREAM_REPO: AcademySoftwareFoundation/OpenRV
@@ -86,7 +87,7 @@ jobs:
   build:
     name: Build all-codec Windows release
     needs: sync
-    if: ${{ needs.sync.outputs.updated == 'true' || github.event_name == 'workflow_dispatch' }}
+    if: ${{ needs.sync.outputs.updated == 'true' || (github.event_name == 'workflow_dispatch' && github.event.inputs.force_build == 'true') }}
     runs-on: windows-2022
     timeout-minutes: 360
 
@@ -164,7 +165,7 @@ jobs:
         shell: msys2 {0}
         run: mkdir -p /c/qt
 
-      - name: Install Qt ${{ env.QT_VERSION }}
+      - name: Install Qt 6.5.3
         uses: jurplel/install-qt-action@v4
         with:
           version: '${{ env.QT_VERSION }}'
@@ -280,7 +281,7 @@ jobs:
             - Base: `${{ env.CUSTOM_BRANCH }}` = upstream `${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_BRANCH }}` + local defaults patch
             - Local defaults: `lookback = 0` (no look-ahead cache behind playhead), `readerThreads = 1`
             - Codecs: all non-free decoders/encoders enabled (hevc, ac3, eac3, aac*, prores*, dnxhd, dvvideo, qtrle, vp9*, bink*, svq1/3, mpeg2video)
-            - Upstream commit: ${{ github.sha }}
+            - Upstream commit: the tip of `${{ env.UPSTREAM_REPO }}@${{ env.UPSTREAM_BRANCH }}` merged into `${{ env.CUSTOM_BRANCH }}` at build time (see run ${{ github.run_id }})
 
             `OpenRV-*-win64.zip` is the runnable tree: unzip and start `bin\rv.exe`.
 
@@ -291,3 +292,66 @@ jobs:
           name: openrv-win64-${{ steps.ver.outputs.tag }}
           path: ${{ steps.pkg.outputs.zip }}
           if-no-files-found: warn
+
+  notify-failure:
+    name: Report failure (issue + optional email)
+    needs: [sync, build]
+    if: failure()
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+      SMTP_PORT: ${{ secrets.SMTP_PORT }}
+      SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+      SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+      MAIL_TO: ${{ secrets.MAIL_TO }}
+    steps:
+      - name: Create or comment on the failure issue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+            const body = [
+              '**自动流水线失败**',
+              '',
+              `- run: ${runUrl}`,
+              `- 事件: ${context.eventName}`,
+              `- 触发时间 (UTC): ${new Date().toISOString()}`,
+              '',
+              '常见原因：上游改了 Options.cpp / CMakeLists.txt 导致 merge 冲突，或依赖编译失败。点上面的链接看失败 job 的日志。'
+            ].join('\n');
+            const { data: issues } = await github.rest.issues.listForRepo({
+              owner: context.repo.owner, repo: context.repo.repo, state: 'open', labels: 'ci-failure', per_page: 5
+            });
+            if (issues.length) {
+              await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: issues[0].number, body });
+              core.info(`commented on issue #${issues[0].number}`);
+            } else {
+              const created = await github.rest.issues.create({
+                owner: context.repo.owner, repo: context.repo.repo,
+                title: 'OpenRV 自动构建失败', body, labels: ['ci-failure']
+              });
+              core.info(`created issue #${created.data.number}`);
+            }
+
+      - name: Send email notification
+        if: env.SMTP_PASSWORD != '' && env.MAIL_TO != ''
+        uses: dawidd6/action-send-mail@v3
+        with:
+          server_address: ${{ env.SMTP_SERVER }}
+          server_port: ${{ env.SMTP_PORT }}
+          secure: true
+          username: ${{ env.SMTP_USERNAME }}
+          password: ${{ env.SMTP_PASSWORD }}
+          to: ${{ env.MAIL_TO }}
+          from: OpenRV CI
+          subject: "[OpenRV] 自动构建失败 (run ${{ github.run_id }})"
+          body: |
+            自动流水线失败。
+            事件: ${{ github.event_name }}
+            run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+            时间(UTC): ${{ github.run_started_at }}
+
+            常见原因：上游改动导致 merge 冲突，或依赖编译失败。
