@@ -15,6 +15,30 @@ SET(RV_REVISION_NUMBER "0" CACHE STRING "RV's revision number")
 SET(RV_VERSION_YEAR "2026" CACHE STRING "RV's year of release.")
 # cmake-format: on
 
+# ---------------------------------------------------------------------------
+# Local fork (MRanuo/OpenRV): enable every FFmpeg "non-free" decoder/encoder by
+# default, so a plain `cmake` of this branch yields the all-codec build without
+# having to pass -DRV_FFMPEG_NON_FREE_DECODERS_TO_ENABLE.
+#   - mio_ffmpeg turns each entry into -D__FFMPEG_ENABLE_NON_FREE_DECODER_<name>
+#     which removes it from src/lib/image/mio_ffmpeg/init.cpp's block list.
+#   - cmake/dependencies/ffmpeg.cmake stops passing --disable-decoder/--disable-encoder
+#     for each entry.
+# Explicit values passed on the command line still win (CACHE without FORCE).
+# ---------------------------------------------------------------------------
+IF(NOT RV_FFMPEG_NON_FREE_DECODERS_TO_ENABLE)
+  SET(RV_FFMPEG_NON_FREE_DECODERS_TO_ENABLE
+      "aac;aac_at;aac_fixed;aac_latm;ac3;ac3_fixed;eac3;bink;binkaudio_dct;binkaudio_rdft;dnxhd;dvvideo;prores;prores_raw;prores_aw;prores_ks;prores_lgpl;qtrle;vp9;vp9_cuvid;vp9_mediacodec;vp9_qsv;vp9_rkmpp;vp9_v4l2m2m;hevc;mpeg2video;svq1;svq3"
+      CACHE STRING "FFmpeg non-free decoders to enable (local fork default: all)"
+  )
+ENDIF()
+
+IF(NOT RV_FFMPEG_NON_FREE_ENCODERS_TO_ENABLE)
+  SET(RV_FFMPEG_NON_FREE_ENCODERS_TO_ENABLE
+      "aac;aac_mf;dnxhd;dvvideo;prores;qtrle;vp9_qsv;vp9_vaapi"
+      CACHE STRING "FFmpeg non-free encoders to enable (local fork default: all)"
+  )
+ENDIF()
+
 IF(NOT CMAKE_BUILD_TYPE)
   SET(CMAKE_BUILD_TYPE
       "Debug"
