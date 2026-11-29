@@ -305,7 +305,7 @@ jobs:
           if-no-files-found: warn
 
   notify-failure:
-    name: Report failure (issue + optional email)
+    name: Report failure (summary + issue + optional email)
     needs: [sync, build]
     if: failure()
     runs-on: ubuntu-latest
@@ -319,32 +319,49 @@ jobs:
       SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
       MAIL_TO: ${{ secrets.MAIL_TO }}
     steps:
+      - name: Write the run summary
+        shell: bash
+        run: |
+          {
+            echo '## 自动流水线失败'
+            echo ''
+            echo "- run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "- 事件: ${{ github.event_name }}"
+            echo "- 时间(UTC): $(date -u +%FT%TZ)"
+            echo ''
+            echo '常见原因：上游改动导致 merge 冲突，或依赖编译失败。'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: Create or comment on the failure issue
+        continue-on-error: true
         uses: actions/github-script@v7
         with:
           script: |
-            const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
-            const body = [
-              '**自动流水线失败**',
-              '',
-              `- run: ${runUrl}`,
-              `- 事件: ${context.eventName}`,
-              `- 触发时间 (UTC): ${new Date().toISOString()}`,
-              '',
-              '常见原因：上游改了 Options.cpp / CMakeLists.txt 导致 merge 冲突，或依赖编译失败。点上面的链接看失败 job 的日志。'
-            ].join('\n');
-            const { data: issues } = await github.rest.issues.listForRepo({
-              owner: context.repo.owner, repo: context.repo.repo, state: 'open', labels: 'ci-failure', per_page: 5
-            });
-            if (issues.length) {
-              await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: issues[0].number, body });
-              core.info(`commented on issue #${issues[0].number}`);
-            } else {
-              const created = await github.rest.issues.create({
-                owner: context.repo.owner, repo: context.repo.repo,
-                title: 'OpenRV 自动构建失败', body, labels: ['ci-failure']
+            try {
+              const runUrl = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+              const title = '[CI] OpenRV 自动构建失败';
+              const body = [
+                '**自动流水线失败**',
+                '',
+                `- run: ${runUrl}`,
+                `- 事件: ${context.eventName}`,
+                `- 时间 (UTC): ${new Date().toISOString()}`,
+                '',
+                '常见原因：上游改动导致 merge 冲突，或依赖编译失败。点上面的链接看失败 job 的日志。'
+              ].join('\n');
+              const { data: open } = await github.rest.issues.listForRepo({
+                owner: context.repo.owner, repo: context.repo.repo, state: 'open', per_page: 30
               });
-              core.info(`created issue #${created.data.number}`);
+              const existing = open.find(i => i.title === title);
+              if (existing) {
+                await github.rest.issues.createComment({ owner: context.repo.owner, repo: context.repo.repo, issue_number: existing.number, body });
+                core.info(`commented on issue #${existing.number}`);
+              } else {
+                const created = await github.rest.issues.create({ owner: context.repo.owner, repo: context.repo.repo, title, body });
+                core.info(`created issue #${created.data.number}`);
+              }
+            } catch (e) {
+              core.warning(`issue notification skipped: ${e.message}`);
             }
 
       - name: Send email notification
